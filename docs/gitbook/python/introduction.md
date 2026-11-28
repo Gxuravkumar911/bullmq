@@ -93,6 +93,29 @@ queue = Queue("myQueue", {"connection": connection, "prefix": "{myprefix}"})
 worker = Worker("myQueue", process, {"connection": connection, "prefix": "{myprefix}"})
 ```
 
+## Redis Sentinel
+
+Pass the sentinel addresses and the master group name in the `connection` dict, using the same option names as ioredis in the Node.js package. The master is discovered through the sentinels and looked up again after a failover:
+
+```python
+from bullmq import Queue, Worker
+
+connection = {
+    "sentinels": [
+        {"host": "sentinel-1", "port": 26379},
+        {"host": "sentinel-2", "port": 26379},
+    ],
+    "name": "mymaster",
+    # "password": "<master password>",
+    # "sentinelPassword": "<sentinel password>",  # if the sentinels require auth
+}
+
+queue = Queue("myQueue", {"connection": connection})
+worker = Worker("myQueue", process, {"connection": connection})
+```
+
+`sentinelUsername` and `sentinelPassword` authenticate against the sentinels, while the other keys (`password`, `username`, `db`, `ssl`, ...) apply to the master connections.
+
 ## PostgreSQL backend
 
 The `Queue`, `Worker` and `FlowProducer` APIs can run on PostgreSQL instead of Redis. Python `QueueEvents` remains Redis-only and cannot consume PostgreSQL events. Install the package with the `postgres` extra, which adds the [psycopg](https://www.psycopg.org) driver:

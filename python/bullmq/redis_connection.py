@@ -8,12 +8,16 @@ from redis.exceptions import (
    ConnectionError,
    TimeoutError
 )
+import inspect
 import warnings
 import os
+from typing import Any
 from bullmq.types.connection_options import ConnectionOptions
 from bullmq.utils import isRedisVersionLowerThan, is_redis_cluster, get_cluster_nodes, get_node_client
 
 basePath = os.path.dirname(os.path.realpath(__file__))
+
+DEFAULT_SENTINEL_PORT = 26379
 
 # Script definitions mapping script names to their file names
 SCRIPT_DEFINITIONS = {
@@ -94,11 +98,14 @@ class RedisConnection:
             )
         self.version: Optional[str] = None
         self.skipVersionCheck = skipVersionCheck
+        self._sentinel: Optional[redis.Sentinel] = None
         retry = Retry(ExponentialBackoff(cap=20, base=1), 20)
         retry_errors = [BusyLoadingError, ConnectionError, TimeoutError]
 
         if isinstance(redisOpts, (redis.Redis, RedisCluster)):
             self.conn = redisOpts
+        elif isinstance(redisOpts, dict) and "sentinels" in redisOpts:
+            self.conn = self._create_sentinel_client(redisOpts, retry, retry_errors)
         elif isinstance(redisOpts, dict):
             defaultOpts = {
                 "host": "localhost",
@@ -120,6 +127,53 @@ class RedisConnection:
 
         self.commands = {}
         self.loadCommands()
+
+    def _create_sentinel_client(self, redisOpts: dict, retry: Retry, retry_errors: list) -> redis.Redis:
+        """
+        Build a client for the master of a Redis Sentinel group.
+
+        Uses the same option names as ioredis in the Node.js package:
+        ``sentinels`` (a list of ``{"host", "port"}`` dicts or ``(host, port)``
+        tuples), ``name`` (the master group name) and optionally
+        ``sentinelUsername`` / ``sentinelPassword`` to authenticate against the
+        sentinels. Every other key is passed to the master connections, as for
+        a standalone connection.
+
+        Each RedisConnection gets its own client, so a worker's blocking
+        connection does not share sockets with its command connection, and
+        the master is looked up again through the sentinels after a failover.
+        """
+        opts = dict(redisOpts)
+        sentinels = [_parse_sentinel_address(s) for s in opts.pop("sentinels") or []]
+        if not sentinels:
+            raise ValueError('"sentinels" must list at least one sentinel address')
+        name = opts.pop("name", None)
+        if not name:
+            raise ValueError('"name" (the Sentinel master group name) is required when "sentinels" is set')
+
+        # Like redis-py's own default, socket options also apply to the
+        # connections to the sentinels themselves.
+        sentinel_kwargs = {k: v for k, v in opts.items() if k.startswith("socket_")}
+        for option, kwarg in (("sentinelUsername", "username"), ("sentinelPassword", "password")):
+            value = opts.pop(option, None)
+            if value is not None:
+                sentinel_kwargs[kwarg] = value
+
+        # The master address comes from the sentinels, and a client built from
+        # a pool cannot be a single-connection client.
+        for option in ("host", "port", "single_connection_client"):
+            opts.pop(option, None)
+
+        # redis.Redis() always puts its socket_timeout default in the pool's
+        # connection kwargs, but master_for() leaves it out. Set it explicitly
+        # so _ensure_socket_timeout_exceeds() can raise it for blocking calls.
+        opts.setdefault("socket_timeout", _default_socket_timeout())
+
+        self._sentinel = redis.Sentinel(sentinels, sentinel_kwargs=sentinel_kwargs)
+        return self._sentinel.master_for(
+            name,
+            **{"decode_responses": True, "retry": retry, "retry_on_error": retry_errors, **opts},
+        )
 
     def _ensure_socket_timeout_exceeds(self, blocking_timeout: float) -> None:
         """
@@ -167,7 +221,11 @@ class RedisConnection:
         """
         Close the connection
         """
-        return await self.conn.aclose()
+        try:
+            await self.conn.aclose()
+        finally:
+            if self._sentinel is not None:
+                await self._sentinel.aclose()
 
     async def getRedisVersion(self) -> Optional[str]:
         if self.version is not None:
@@ -233,3 +291,18 @@ class RedisConnection:
         connection_kwargs = getattr(pool, "connection_kwargs", None)
         if isinstance(connection_kwargs, dict):
             connection_kwargs["client_name"] = name
+
+
+def _parse_sentinel_address(address: Any) -> tuple[str, int]:
+    """
+    Accept a sentinel address as ``{"host": ..., "port": ...}`` (the ioredis
+    shape) or as a ``(host, port)`` tuple.
+    """
+    if isinstance(address, dict):
+        return address.get("host", "localhost"), int(address.get("port", DEFAULT_SENTINEL_PORT))
+    host, port = address
+    return host, int(port)
+
+
+def _default_socket_timeout() -> Optional[float]:
+    return inspect.signature(redis.Redis.__init__).parameters["socket_timeout"].default
